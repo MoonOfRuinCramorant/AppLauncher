@@ -967,12 +967,42 @@ function isUriSchemePath(p) {
   return true;
 }
 
+// Start a detached process safely. CreateProcess failures are reported by
+// Node as an asynchronous 'error' event, so a try/catch around spawn() cannot
+// catch them; without a listener they become an uncaughtException in the main
+// process and Electron shows a fatal "A JavaScript error occurred" dialog.
+function spawnDetached(exe, argArray, cwd) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(exe, argArray, { detached: true, stdio: 'ignore', cwd });
+    } catch (err) {
+      resolve({ ok: false, error: err });
+      return;
+    }
+    // Keep the listener for the whole lifetime of the ChildProcess.
+    child.on('error', (err) => resolve({ ok: false, error: err }));
+    child.once('spawn', () => {
+      child.unref();
+      resolve({ ok: true });
+    });
+  });
+}
+
+// Some .exe files (e.g. game launchers) declare
+// requestedExecutionLevel=requireAdministrator in their manifest. Windows
+// refuses CreateProcess from a non-elevated process with
+// ERROR_ELEVATION_REQUIRED (740), which libuv surfaces as EACCES. Fall back to
+// ShellExecuteEx 'runas' so Windows shows the UAC prompt instead of crashing.
+function needsElevation(err) {
+  return !!err && (err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'UV_EACCES');
+}
+
 ipcMain.handle('app:launch', async (_event, appPath, args) => {
   try {
     // Handle shell paths (system folders like Recycle Bin, This PC, etc.)
     if (appPath && appPath.startsWith('shell:')) {
-      const child = spawn('explorer.exe', [appPath], { detached: true, stdio: 'ignore' });
-      child.unref();
+      await spawnDetached('explorer.exe', [appPath]);
       return { success: true };
     }
 
@@ -990,12 +1020,13 @@ ipcMain.handle('app:launch', async (_event, appPath, args) => {
       const argArray = args && args.trim()
         ? args.match(/(?:[^\s"]+|"[^"]*")+/g)?.map(a => a.replace(/^"|"$/g, '')) || []
         : [];
-      const child = spawn(appPath, argArray, {
-        detached: true,
-        stdio: 'ignore',
-        cwd: path.dirname(appPath)
-      });
-      child.unref();
+      const result = await spawnDetached(appPath, argArray, path.dirname(appPath));
+      if (!result.ok) {
+        if (needsElevation(result.error)) {
+          return await elevateAndLaunch(appPath, args);
+        }
+        return { success: false, error: '启动失败: ' + (result.error.message || String(result.error)) };
+      }
     } else {
       await shell.openPath(appPath);
     }
@@ -1022,7 +1053,7 @@ ipcMain.handle('app:launch', async (_event, appPath, args) => {
 // The PowerShell command is passed via -EncodedCommand (UTF-16LE base64) so
 // we never have to fight Windows quoting/escaping rules for paths that
 // contain spaces, apostrophes, CJK characters, etc.
-ipcMain.handle('app:launchAsAdmin', async (_event, appPath, args) => {
+async function elevateAndLaunch(appPath, args) {
   // Write a small debug log next to main.js so failures can be diagnosed.
   const log = (msg) => {
     try {
@@ -1145,12 +1176,14 @@ exit 1
     log('EXCEPTION: ' + (err && err.stack ? err.stack : err));
     return { success: false, error: err.message || String(err) };
   }
-});
+}
+
+ipcMain.handle('app:launchAsAdmin', (_event, appPath, args) => elevateAndLaunch(appPath, args));
 
 ipcMain.handle('app:openInExplorer', (_event, filePath) => {
   // For shell paths, open explorer with the shell path
   if (filePath && filePath.startsWith('shell:')) {
-    spawn('explorer.exe', [filePath], { detached: true, stdio: 'ignore' }).unref();
+    spawnDetached('explorer.exe', [filePath]);
     return true;
   }
   shell.showItemInFolder(filePath);
@@ -1605,8 +1638,7 @@ ipcMain.handle('floatball:launchApp', async (_event, appId) => {
   try {
     // Handle shell paths (system folders like Recycle Bin, This PC, etc.)
     if (appItem.path && appItem.path.startsWith('shell:')) {
-      const child = spawn('explorer.exe', [appItem.path], { detached: true, stdio: 'ignore' });
-      child.unref();
+      await spawnDetached('explorer.exe', [appItem.path]);
     } else if (isUriSchemePath(appItem.path)) {
       // Handle URI schemes (e.g. steam://rungameid/..., ms-settings:)
       await shell.openExternal(appItem.path);
@@ -1619,12 +1651,15 @@ ipcMain.handle('floatball:launchApp', async (_event, appId) => {
         const argArray = appItem.args && appItem.args.trim()
           ? appItem.args.match(/(?:[^\s"]+|"[^"]*")+/g)?.map(a => a.replace(/^"|"$/g, '')) || []
           : [];
-        const child = spawn(appItem.path, argArray, {
-          detached: true,
-          stdio: 'ignore',
-          cwd: path.dirname(appItem.path)
-        });
-        child.unref();
+        const result = await spawnDetached(appItem.path, argArray, path.dirname(appItem.path));
+        if (!result.ok) {
+          if (needsElevation(result.error)) {
+            const elevated = await elevateAndLaunch(appItem.path, appItem.args || '');
+            if (!elevated.success) return elevated;
+          } else {
+            return { success: false, error: '启动失败: ' + (result.error.message || String(result.error)) };
+          }
+        }
       } else {
         await shell.openPath(appItem.path);
       }
@@ -2062,7 +2097,7 @@ function refreshIconCache() {
     }
 
     // 3) Ask the shell to refresh associations / icons (lightweight, no flicker)
-    spawn('ie4uinit.exe', ['-show'], { detached: true, stdio: 'ignore' }).unref();
+    spawnDetached('ie4uinit.exe', ['-show']);
   } catch (err) {
     console.warn('refreshIconCache failed (non-fatal):', err.message);
   }
